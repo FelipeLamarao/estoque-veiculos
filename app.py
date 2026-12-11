@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import os
+import re
 import numpy as np
 import glob
 
@@ -78,6 +79,80 @@ st.markdown("""
 def format_currency(value):
     return f"R$ {value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
+
+def normalize_color(value):
+    """Padroniza nomes de cores entre Estoque Físico e Em Progresso (remove asteriscos, códigos GM e acabamento)."""
+    if pd.isna(value):
+        return "NÃO INFORMADA"
+    text = str(value).replace('"', '').strip().upper()
+    if not text or text in ("NAN", "NONE"):
+        return "NÃO INFORMADA"
+    # Ex: "PINT EXT(GVR) SOL *VERDE CACTI*" -> "VERDE CACTI"
+    match_pint = re.search(r'^PINT\s+EXT.*?\*(.+?)\*', text)
+    if match_pint:
+        text = match_pint.group(1)
+    else:
+        text = text.lstrip('*').rstrip('*').strip()
+        # Ex: "BRANCO SUMMIT (GAZ) SOL" -> "BRANCO SUMMIT"
+        text = re.sub(r'\s*\([^)]*\).*$', '', text)
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text if text else "NÃO INFORMADA"
+
+
+def build_color_summary(dataframe):
+    """Retorna tabela resumida de quantidade por cor dividida em Estoque Físico, Em Progresso e Total."""
+    columns = ["Cor", "Estoque Físico", "Em Progresso", "Total"]
+    if dataframe.empty:
+        return pd.DataFrame(columns=columns)
+
+    pivot = (
+        dataframe.groupby(["cor", "Fase"])
+        .size()
+        .unstack(fill_value=0)
+        .reindex(columns=["Estoque Físico", "Em Progresso"], fill_value=0)
+    )
+    pivot["Total"] = pivot["Estoque Físico"] + pivot["Em Progresso"]
+    pivot = pivot.reset_index().rename(columns={"cor": "Cor"})
+    pivot = pivot.sort_values(by=["Total", "Cor"], ascending=[False, True]).reset_index(drop=True)
+
+    total_row = pd.DataFrame([{
+        "Cor": "TOTAL",
+        "Estoque Físico": int(pivot["Estoque Físico"].sum()),
+        "Em Progresso": int(pivot["Em Progresso"].sum()),
+        "Total": int(pivot["Total"].sum()),
+    }])
+    return pd.concat([pivot, total_row], ignore_index=True)
+
+
+def build_model_color_summary(dataframe):
+    """Retorna tabela detalhada por Modelo, Ano e Cor dividida em Estoque Físico, Em Progresso e Total."""
+    columns = ["Modelo", "Ano", "Cor", "Estoque Físico", "Em Progresso", "Total"]
+    if dataframe.empty:
+        return pd.DataFrame(columns=columns)
+
+    pivot = (
+        dataframe.groupby(["modelo", "ano", "cor", "Fase"])
+        .size()
+        .unstack(fill_value=0)
+        .reindex(columns=["Estoque Físico", "Em Progresso"], fill_value=0)
+    )
+    pivot["Total"] = pivot["Estoque Físico"] + pivot["Em Progresso"]
+    pivot = pivot.reset_index().rename(columns={"modelo": "Modelo", "ano": "Ano", "cor": "Cor"})
+    pivot = pivot.sort_values(
+        by=["Modelo", "Ano", "Total", "Cor"],
+        ascending=[True, True, False, True]
+    ).reset_index(drop=True)
+
+    total_row = pd.DataFrame([{
+        "Modelo": "TOTAL",
+        "Ano": "",
+        "Cor": "",
+        "Estoque Físico": int(pivot["Estoque Físico"].sum()),
+        "Em Progresso": int(pivot["Em Progresso"].sum()),
+        "Total": int(pivot["Total"].sum()),
+    }])
+    return pd.concat([pivot, total_row], ignore_index=True)
+
 # Load data with caching as strictly required
 @st.cache_data(ttl=60)
 def load_data(filepath):
@@ -93,6 +168,9 @@ def load_data(filepath):
         # If read_csv fallback fails due to single column (e.g. if it is comma-separated instead of semicolon-separated), reload with ','
         if df.shape[1] <= 1:
             df = pd.read_csv(filepath, sep=',', encoding='utf-8')
+
+    # Remove completely empty trailing rows from exported spreadsheets/CSVs
+    df = df.dropna(how='all').reset_index(drop=True)
 
     # Strip double quotes from all string/object columns to avoid unbalanced quote artifacts
     for col in df.select_dtypes(include='object').columns:
@@ -173,6 +251,8 @@ def load_data(filepath):
             df[col] = df[col].fillna('').astype(str).str.strip()
         else:
             df[col] = ''
+
+    df["cor"] = df["cor"].apply(normalize_color)
 
     # Check case-insensitively for a column named 'familia'
     familia_col = next((col for col in df.columns if col.lower() == 'familia'), None)
@@ -267,6 +347,17 @@ else:
         options=all_families,
         placeholder="Todas as famílias"
     )
+
+    # 0.2 Modelo do Veículo Filter
+    if selected_families:
+        available_models = sorted(m for m in df[df["familia"].isin(selected_families)]["modelo"].unique() if m)
+    else:
+        available_models = sorted(m for m in df["modelo"].unique() if m)
+    selected_models = st.sidebar.multiselect(
+        "Filtrar por Modelo",
+        options=available_models,
+        placeholder="Todos os modelos"
+    )
     
     # 1. Brand Filter
     all_brands = sorted(df["Marca"].unique())
@@ -331,6 +422,9 @@ else:
     # Apply sidebar filters
     if selected_families:
         filtered_df = filtered_df[filtered_df["familia"].isin(selected_families)]
+
+    if selected_models:
+        filtered_df = filtered_df[filtered_df["modelo"].isin(selected_models)]
         
     if selected_brands:
         filtered_df = filtered_df[filtered_df["Marca"].isin(selected_brands)]
@@ -400,6 +494,64 @@ else:
                 f"</p>",
                 unsafe_allow_html=True
             )
+
+    st.markdown("<hr style='margin: 20px 0; border: 0; border-top: 1px solid #E5E7EB;'>", unsafe_allow_html=True)
+
+    # --- RESUMO POR COR (ESTOQUE FÍSICO VS EM PROGRESSO) ---
+    st.subheader("🎨 Resumo de Quantidade por Cor (Estoque Físico vs. Em Progresso)")
+
+    if filtered_df.empty:
+        st.info("Nenhum veículo encontrado para os filtros selecionados.")
+    else:
+        tab_cor, tab_modelo_cor = st.tabs(["Resumo por Cor", "Detalhado por Modelo, Ano e Cor"])
+
+        with tab_cor:
+            color_summary_df = build_color_summary(filtered_df)
+            styled_color_summary = color_summary_df.style.apply(
+                lambda row: [
+                    "font-weight: 700; background-color: #EFF6FF; color: #1E3A8A;"
+                    if row["Cor"] == "TOTAL" else ""
+                    for _ in row
+                ],
+                axis=1
+            )
+            st.dataframe(
+                styled_color_summary,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Cor": st.column_config.TextColumn("Cor"),
+                    "Estoque Físico": st.column_config.NumberColumn("Estoque Físico", format="%d"),
+                    "Em Progresso": st.column_config.NumberColumn("Em Progresso", format="%d"),
+                    "Total": st.column_config.NumberColumn("Total", format="%d"),
+                }
+            )
+
+        with tab_modelo_cor:
+            model_color_summary_df = build_model_color_summary(filtered_df)
+            styled_model_color = model_color_summary_df.style.apply(
+                lambda row: [
+                    "font-weight: 700; background-color: #EFF6FF; color: #1E3A8A;"
+                    if row["Modelo"] == "TOTAL" else ""
+                    for _ in row
+                ],
+                axis=1
+            )
+            st.dataframe(
+                styled_model_color,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Modelo": st.column_config.TextColumn("Modelo"),
+                    "Ano": st.column_config.TextColumn("Ano"),
+                    "Cor": st.column_config.TextColumn("Cor"),
+                    "Estoque Físico": st.column_config.NumberColumn("Estoque Físico", format="%d"),
+                    "Em Progresso": st.column_config.NumberColumn("Em Progresso", format="%d"),
+                    "Total": st.column_config.NumberColumn("Total", format="%d"),
+                }
+            )
+
+    st.markdown("<hr style='margin: 20px 0; border: 0; border-top: 1px solid #E5E7EB;'>", unsafe_allow_html=True)
         
     # --- CRITICAL VEHICLES (OVER 90 DAYS) ---
     veiculos_criticos = filtered_df[filtered_df["Dias estoque"] > 90]
