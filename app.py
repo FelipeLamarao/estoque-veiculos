@@ -153,6 +153,33 @@ def build_model_color_summary(dataframe):
     }])
     return pd.concat([pivot, total_row], ignore_index=True)
 
+
+def build_family_model_summary(dataframe):
+    """Retorna resumo agrupado por Modelo dividido em Estoque Físico, Em Progresso e Total (inteiros)."""
+    if dataframe.empty:
+        return pd.DataFrame({
+            "Modelo": pd.Series(dtype="str"),
+            "Estoque Físico": pd.Series(dtype="int64"),
+            "Em Progresso": pd.Series(dtype="int64"),
+            "Total": pd.Series(dtype="int64"),
+        })
+
+    pivot = (
+        dataframe.groupby(["modelo", "Fase"])
+        .size()
+        .unstack(fill_value=0)
+        .reindex(columns=["Estoque Físico", "Em Progresso"], fill_value=0)
+    )
+    pivot["Estoque Físico"] = pivot["Estoque Físico"].astype(int)
+    pivot["Em Progresso"] = pivot["Em Progresso"].astype(int)
+    pivot["Total"] = (pivot["Estoque Físico"] + pivot["Em Progresso"]).astype(int)
+
+    summary = pivot.reset_index().rename(columns={"modelo": "Modelo"})
+    summary["Modelo"] = summary["Modelo"].astype(str)
+    summary = summary[["Modelo", "Estoque Físico", "Em Progresso", "Total"]]
+    summary = summary.sort_values(by=["Total", "Modelo"], ascending=[False, True]).reset_index(drop=True)
+    return summary
+
 # Load data with caching as strictly required
 @st.cache_data(ttl=60)
 def load_data(filepath):
@@ -596,7 +623,27 @@ else:
         )
         
     st.markdown("<hr style='margin: 20px 0; border: 0; border-top: 1px solid #E5E7EB;'>", unsafe_allow_html=True)
-    
+
+    # --- RESUMO POR MODELO DA FAMÍLIA SELECIONADA ---
+    if selected_families:
+        st.subheader("Resumo por Modelo da Família Selecionada")
+        if filtered_df.empty:
+            st.info("Nenhum veículo encontrado para os filtros selecionados.")
+        else:
+            family_model_summary_df = build_family_model_summary(filtered_df)
+            st.dataframe(
+                family_model_summary_df,
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "Modelo": st.column_config.TextColumn("Modelo"),
+                    "Estoque Físico": st.column_config.NumberColumn("Estoque Físico", format="%d"),
+                    "Em Progresso": st.column_config.NumberColumn("Em Progresso", format="%d"),
+                    "Total": st.column_config.NumberColumn("Total", format="%d"),
+                }
+            )
+        st.markdown("<hr style='margin: 20px 0; border: 0; border-top: 1px solid #E5E7EB;'>", unsafe_allow_html=True)
+
     # --- DATAFRAME VIEW ---
     st.subheader("Resultados do Estoque")
     
